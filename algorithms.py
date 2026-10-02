@@ -383,8 +383,10 @@ class PhasedGnnUCB(GnnUCB):
         # the pre-masking behavior for ablation; the visited set is then never consulted.
         self.mask_revisit = bool(mask_revisit)
         self.visited = set()
-        if self.scan_tie_break not in {"first", "random"}:
-            raise ValueError(f"scan_tie_break must be 'first' or 'random', got: {scan_tie_break}")
+        if self.scan_tie_break not in {"first", "random", "random_cluster"}:
+            raise ValueError(f"scan_tie_break must be 'first', 'random' or 'random_cluster', got: {scan_tie_break}")
+        if self.scan_tie_break == "random_cluster" and scan_indexer is None:
+            raise ValueError("scan_tie_break='random_cluster' needs a scan_indexer (cluster assignment)")
         if net == 'NN':
             self.name = 'PhasedNN-UCB'
         else:
@@ -440,6 +442,9 @@ class PhasedGnnUCB(GnnUCB):
         confound when comparing exact vs approximated runs, hence the flag:
           - "first"  : original behaviour (lowest-indexed tied arm). Default.
           - "random" : sample uniformly among the tied arms, via the algorithm's own RNG.
+          - "random_cluster" : CONTROL, ignores `values` and the active set entirely: draw a
+            cluster uniformly among those with an unpulled member, then a uniform unpulled
+            member. Scoring/training still run so the per-round cost is unchanged.
 
         Ties are compared with exact equality on purpose: under nearest-rep copying the tied
         values are bit-identical copies, so no tolerance is needed or wanted.
@@ -447,8 +452,21 @@ class PhasedGnnUCB(GnnUCB):
         Already-pulled arms are masked out of the candidate pool first, so the
         byte-identical-tie pathology can no longer re-query the same cluster arm.
         """
+        if self.scan_tie_break == "random_cluster":
+            return self._mark(self._random_cluster_member())
         cand = self._mask_visited(self.maximizers)
         return self._mark(self._argmax_over(cand, values))
+
+    def _random_cluster_member(self) -> int:
+        """Uniform cluster (among those with an unpulled arm), then uniform unpulled member."""
+        rep_of = np.asarray(self.scan_indexer.rep_of, dtype=np.int64)
+        free = np.ones(self.num_actions, dtype=bool)
+        if self.mask_revisit and self.visited:
+            free[np.fromiter(self.visited, dtype=np.int64)] = False
+        clusters = np.unique(rep_of[free])
+        c = clusters[self._rds.randint(len(clusters))]
+        members = np.flatnonzero(free & (rep_of == c))
+        return int(members[self._rds.randint(len(members))])
 
     def select(self):
         """
