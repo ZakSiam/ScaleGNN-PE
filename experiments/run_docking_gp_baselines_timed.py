@@ -140,6 +140,45 @@ def build_fixed_embeddings(graphs, feat_dim, args):
     return Z
 
 
+def _morgan_chunk(smiles, radius, nbits):
+    from rdkit import Chem, RDLogger
+    from rdkit.Chem import rdFingerprintGenerator
+    RDLogger.DisableLog("rdApp.*")
+    gen = rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=nbits)
+    out = np.zeros((len(smiles), nbits), dtype=np.uint8)
+    for i, smi in enumerate(smiles):
+        mol = Chem.MolFromSmiles(smi)
+        if mol is not None:
+            out[i] = gen.GetFingerprintAsNumPy(mol)
+    return np.packbits(out, axis=1)
+
+
+def build_morgan_fingerprints(row_ids, args):
+    """Binary Morgan fingerprints (packed uint8, (N, nbits/8)) aligned to the action order.
+
+    Depends only on (target, radius, nbits), so it is cached next to the GNN embedding cache.
+    Unparseable SMILES get an all-zero fingerprint (Tanimoto 0 to everything)."""
+    import pyarrow.parquet as pq
+    from multiprocessing import Pool
+    cache = None
+    if getattr(args, "emb_cache_dir", None):
+        cache = os.path.join(args.emb_cache_dir, f"morgan_{args.target}_r{args.morgan_radius}_b{args.morgan_bits}.npy")
+        if os.path.exists(cache):
+            F = np.load(cache)
+            if F.shape[0] == len(row_ids):
+                return F
+    smiles = pq.read_table(f"{args.target}_processed.parquet", columns=["smiles"]).column("smiles").to_pylist()
+    smiles = [smiles[int(r)] for r in row_ids]
+    step = 10000
+    chunks = [(smiles[i:i + step], args.morgan_radius, args.morgan_bits) for i in range(0, len(smiles), step)]
+    with Pool(min(64, os.cpu_count() or 8)) as pool:
+        F = np.concatenate(pool.starmap(_morgan_chunk, chunks), axis=0)
+    if cache is not None:
+        os.makedirs(args.emb_cache_dir, exist_ok=True)
+        np.save(cache, F)
+    return F
+
+
 class IncrementalRBF_GP:
     """
     A small GP regressor for RBF kernel with incremental Cholesky updates.
@@ -165,7 +204,10 @@ class IncrementalRBF_GP:
     """
 
     def __init__(self, length_scale: float, noise_var: float, output_scale: float = 1.0, jitter: float = 1e-8,
-                 torch_device=None):
+                 torch_device=None, kernel: str = "rbf"):
+        # kernel="tanimoto": k(x,x') = sigma_f^2 * <x,x'> / (|x|^2 + |x'|^2 - <x,x'>) on binary
+        # fingerprints (self-kernel sigma_f^2, same as RBF, so the rest of the GP is unchanged).
+        self.kernel = kernel
         self.ell = float(length_scale)
         self.noise_var = float(noise_var)
         self.sigma_f2 = float(output_scale) ** 2
@@ -186,7 +228,11 @@ class IncrementalRBF_GP:
         """Upload the fixed candidate matrix to the GPU once (reused every round)."""
         if self.tdev is None:
             return
-        self.Zt = torch.as_tensor(np.asarray(Z, dtype=np.float64), device=self.tdev)
+        if self.kernel == "tanimoto":
+            # 0/1 entries: float32 dot products are exact (popcounts <= 2^24), halves GPU memory.
+            self.Zt = torch.as_tensor(np.asarray(Z, dtype=np.float32), device=self.tdev)
+        else:
+            self.Zt = torch.as_tensor(np.asarray(Z, dtype=np.float64), device=self.tdev)
         self.Zt2 = (self.Zt * self.Zt).sum(dim=1)  # (N,)
 
     def _predict_gpu(self):
@@ -199,10 +245,16 @@ class IncrementalRBF_GP:
         Lt = torch.as_tensor(self.L, device=dev)             # (n,n) lower-tri
         yt = torch.as_tensor(self.y, device=dev)             # (n,)
 
-        X2 = (Xt * Xt).sum(dim=1, keepdim=True)              # (n,1)
-        d2 = X2 + Zt2.unsqueeze(0) - 2.0 * (Xt @ Zt.T)       # (n,N)
-        d2.clamp_(min=0.0)
-        K_star = self.sigma_f2 * torch.exp(-0.5 * d2 / (self.ell ** 2))  # (n,N)
+        if self.kernel == "tanimoto":
+            Xf = Xt.to(Zt.dtype)
+            dot = (Xf @ Zt.T).double()                                     # (n,N)
+            den = (Xf * Xf).sum(dim=1, keepdim=True).double() + Zt2.double().unsqueeze(0) - dot
+            K_star = self.sigma_f2 * torch.where(den > 0, dot / den.clamp(min=1e-12), torch.zeros_like(dot))
+        else:
+            X2 = (Xt * Xt).sum(dim=1, keepdim=True)              # (n,1)
+            d2 = X2 + Zt2.unsqueeze(0) - 2.0 * (Xt @ Zt.T)       # (n,N)
+            d2.clamp_(min=0.0)
+            K_star = self.sigma_f2 * torch.exp(-0.5 * d2 / (self.ell ** 2))  # (n,N)
 
         # v = L^{-1} K_star  (L lower-triangular)
         v = torch.linalg.solve_triangular(Lt, K_star, upper=False)      # (n,N)
@@ -227,6 +279,10 @@ class IncrementalRBF_GP:
         # Efficient squared distance: ||a-b||^2 = a^2 + b^2 - 2ab
         A = np.asarray(A, dtype=np.float64)
         B = np.asarray(B, dtype=np.float64)
+        if self.kernel == "tanimoto":
+            dot = A @ B.T
+            den = np.sum(A * A, axis=1, keepdims=True) + np.sum(B * B, axis=1, keepdims=True).T - dot
+            return self.sigma_f2 * np.where(den > 0, dot / np.maximum(den, 1e-12), 0.0)
         A2 = np.sum(A * A, axis=1, keepdims=True)  # (n,1)
         B2 = np.sum(B * B, axis=1, keepdims=True).T  # (1,m)
         d2 = A2 + B2 - 2.0 * (A @ B.T)
@@ -284,15 +340,17 @@ class IncrementalRBF_GP:
         Predict on candidate set Z (N,d).
         Returns: mean_raw (N,), std (N,)
         """
-        Z = np.asarray(Z, dtype=np.float64)
         N = Z.shape[0]
 
         if self.X is None:
             return np.zeros(N, dtype=np.float64), np.sqrt(np.full(N, self._kxx(), dtype=np.float64))
 
-        # GPU fast path for the heavy per-round scoring (uses cached self.Zt).
+        # GPU fast path for the heavy per-round scoring (uses cached self.Zt). Checked before the
+        # float64 cast below: for (N, 2048) fingerprints that cast is a 16 GB copy every round.
         if self.tdev is not None and self.Zt is not None:
             return self._predict_gpu()
+
+        Z = np.asarray(Z, dtype=np.float64)
 
         n = self.X.shape[0]
 
@@ -339,7 +397,12 @@ def run_one(args):
     rewards_arr = np.asarray(graph_rewards, dtype=float)
     max_reward = float(np.max(rewards_arr))
 
-    Z = build_fixed_embeddings(graphs, feat_dim, args)  # (N, D)
+    if args.features == "morgan":
+        row_ids = load_docking_domain.last_row_ids
+        Z = np.unpackbits(build_morgan_fingerprints(row_ids, args), axis=1)[:, :args.morgan_bits]  # (N, bits) 0/1
+        del graphs                                                   # not needed for fingerprint features
+    else:
+        Z = build_fixed_embeddings(graphs, feat_dim, args)  # (N, D)
     N = Z.shape[0]
 
     gp = IncrementalRBF_GP(
@@ -348,6 +411,7 @@ def run_one(args):
         output_scale=1.0,
         jitter=1e-8,
         torch_device=(device if torch.cuda.is_available() else None),
+        kernel=args.kernel,
     )
     # Cache candidate embeddings on GPU once (reused every round) for the fast predict path.
     gp.set_candidates(Z)
@@ -364,6 +428,10 @@ def run_one(args):
     t0 = time.time()
 
     for t in range(args.T):
+        # Optional wall-clock budget: stop before starting a round once the budget is spent, so the
+        # run holds exactly the rounds that completed inside it (e.g. the 300 s Figure 1 window).
+        if args.time_budget_sec > 0 and time.time() - t0 >= args.time_budget_sec:
+            break
         if args.baseline == "random" or t < args.init_random_steps:
             action_t = int(env_rds.randint(N))
         else:
@@ -516,6 +584,14 @@ if __name__ == "__main__":
                              "Byte-identical cache (np.save/np.load); changes runtime only, not results.")
 
     # GP kernel / acquisition settings
+    parser.add_argument("--features", type=str, default="gnn", choices=["gnn", "morgan"],
+                        help="gnn: frozen random GNN embedding (paper default); morgan: binary Morgan fingerprint.")
+    parser.add_argument("--morgan_radius", type=int, default=2)
+    parser.add_argument("--morgan_bits", type=int, default=2048)
+    parser.add_argument("--kernel", type=str, default="rbf", choices=["rbf", "tanimoto"],
+                        help="GP kernel; use tanimoto with --features morgan.")
+    parser.add_argument("--time_budget_sec", type=float, default=0.0,
+                        help="Stop once this much wall-clock has elapsed (0 = run all T rounds).")
     parser.add_argument("--rbf_length_scale", type=float, default=1.0)
 
     parser.add_argument("--init_random_steps", type=int, default=5,

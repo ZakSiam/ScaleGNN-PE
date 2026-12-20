@@ -162,6 +162,7 @@ def run_one(args, train_mode: str):
         reuse_optimizer=args.reuse_optimizer,
         scan_indexer=scan_indexer,
         scan_apply_to=getattr(args, 'domain_scan_apply_to', 'both'),
+        scan_tie_break=args.scan_tie_break,
         lazy_grads=args.lazy_grads,
         # --- PEFT (parameter-space compression) ---
         peft=peft,
@@ -436,6 +437,10 @@ if __name__ == "__main__":
     parser.add_argument("--scan_matfree", type=str, default="auto", choices=["auto", "true", "false"])
     parser.add_argument("--scan_cache_dir", type=str, default=None,
                         help="Directory to cache/reuse the scan indexer across seeds (seed-independent).")
+    parser.add_argument("--scan_tie_break", type=str, default="first",
+                        choices=["first", "random", "random_cluster"],
+                        help="Pick inside the winning cluster: first (lowest index), random member, "
+                             "or random_cluster (control: uniform cluster + uniform member, ignores the bandit).")
     parser.add_argument("--lazy_grads", type=str2bool, default=True)
 
     # PEFT (parameter-space compression) ablations (apply to finetune only)
