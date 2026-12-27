@@ -104,6 +104,7 @@ def run_one(args, train_mode: str):
             kmeans_iter=args.scan_kmeans_iter,
             pivchol_m=args.scan_pivchol_m,
             matfree=(None if args.scan_matfree == "auto" else (args.scan_matfree == "true")),
+            backend=getattr(args, "scan_backend", "cpu"),
             random_state=algo_rds,
         )
 
@@ -368,6 +369,11 @@ if __name__ == "__main__":
     parser.add_argument("--scan_pivchol_m", type=int, default=300, help="Pivoted-Cholesky representative count (reps)")
     parser.add_argument("--scan_matfree", type=str, default="auto", choices=["auto", "true", "false"],
                         help="Matrix-free pivchol (no dense NxN kernel): auto=enable when N>20k, true/false to force.")
+    parser.add_argument("--scan_backend", type=str, default="cpu",
+                        choices=["cpu", "gpu", "auto"],
+                        help="Backend for matrix-free pivoted Cholesky + representative "
+                             "assignment. gpu needs torch + CUDA. Representatives can differ "
+                             "between backends on near-tied pivots, so caches are keyed by backend.")
     parser.add_argument("--scan_tie_break", type=str, default="first", choices=["first", "random"],
                         help="Tie policy for the (C.1) argmax. Scan approximations give whole clusters "
                              "identical variance, so ties are common: first=lowest-indexed tied arm "

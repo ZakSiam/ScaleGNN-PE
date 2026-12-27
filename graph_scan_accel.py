@@ -35,6 +35,15 @@ except Exception:  # pragma: no cover
     _sp_diags = None  # type: ignore
     _HAS_SCIPY = False
 
+# Optional: PyTorch enables the GPU backend for the matrix-free pivchol path.
+# We do NOT require it; without torch (or without a visible CUDA device) the CPU path is used.
+try:
+    import torch  # type: ignore
+    _HAS_TORCH = True
+except Exception:  # pragma: no cover
+    torch = None  # type: ignore
+    _HAS_TORCH = False
+
 
 def _node_base_labels_from_features(feat_mat: np.ndarray) -> List[str]:
     """
@@ -602,6 +611,130 @@ class ScanIndexer:
     meta: Dict
 
 
+# ---------------------------------------------------------------------------
+# GPU backend for the matrix-free pivchol path.
+#
+# Same algorithm as pivoted_cholesky_matfree / assign_to_reps_matfree above; the
+# differences are mechanical and are called out at each site:
+#   * L is stored transposed (m, n) so each Cholesky column is a contiguous row;
+#   * argmax ties resolve to the lowest index explicitly (torch gives no guarantee,
+#     and under unit_diag the first pivot is an N-way tie, so this decides pivot 0);
+#   * float64 throughout -- pivot selection compares residual variances that converge
+#     closely, and fp32 reorders them.
+# Pivots can still differ from the CPU path when near-tied: floating-point reduction
+# order is not identical. Record meta["backend"] and keep the two caches separate.
+# ---------------------------------------------------------------------------
+
+
+def _gpu_require(backend: str) -> None:
+    if not _HAS_TORCH:
+        raise RuntimeError(f"backend={backend!r} needs PyTorch; install torch or use backend='cpu'.")
+    if not torch.cuda.is_available():
+        raise RuntimeError(f"backend={backend!r} needs a CUDA device; none visible.")
+
+
+def _gpu_upload_csr(X, device):
+    """Upload a scipy CSR matrix to `device` as a float64 sparse CSR tensor."""
+    return torch.sparse_csr_tensor(
+        torch.from_numpy(X.indptr.astype(np.int64)).to(device),
+        torch.from_numpy(X.indices.astype(np.int64)).to(device),
+        torch.from_numpy(X.data.astype(np.float64)).to(device),
+        size=(int(X.shape[0]), int(X.shape[1])), dtype=torch.float64, device=device)
+
+
+def _gpu_kernel_column(Xg, X, row_buf, p: int, unit_diag: bool):
+    """K[:, p] = X @ X[p]^T on device. Mirrors _wl_kernel_column, unit-diag snap included."""
+    row_buf.zero_()
+    lo, hi = int(X.indptr[p]), int(X.indptr[p + 1])
+    dev = row_buf.device
+    idx = torch.from_numpy(X.indices[lo:hi].astype(np.int64)).to(dev, non_blocking=True)
+    val = torch.from_numpy(X.data[lo:hi].astype(np.float64)).to(dev, non_blocking=True)
+    row_buf.index_copy_(0, idx, val)
+    col = torch.sparse.mm(Xg, row_buf.unsqueeze(1)).squeeze(1)
+    if unit_diag:
+        col[int(p)] = 1.0   # match _wl_kernel_column / fill_diagonal(K, 1.0)
+    return col
+
+
+def _argmax_first(v) -> int:
+    """np.argmax semantics: lowest index among maxima. torch.argmax does not promise this."""
+    mx = torch.max(v)
+    return int(torch.nonzero(v == mx, as_tuple=False)[0, 0])
+
+
+def pivoted_cholesky_matfree_gpu(X, m: int, tol: float = 1e-12, unit_diag: bool = False,
+                                 device: str = "cuda") -> List[int]:
+    """GPU twin of pivoted_cholesky_matfree (see the section comment above)."""
+    _gpu_require(device)
+    dev = torch.device(device)
+    n = int(X.shape[0])
+    m = int(min(max(m, 1), n))
+
+    Xg = _gpu_upload_csr(X, dev)
+    row_buf = torch.zeros(int(X.shape[1]), dtype=torch.float64, device=dev)
+    d = (torch.ones(n, dtype=torch.float64, device=dev) if unit_diag
+         else torch.from_numpy(_matfree_diag(X, unit_diag=False)).to(dev))
+    Lt = torch.zeros(m, n, dtype=torch.float64, device=dev)   # Lt[t] = column t of L
+
+    pivots: List[int] = []
+    for t in range(m):
+        p = _argmax_first(d)
+        if float(d[p]) <= tol:
+            break
+        pivots.append(p)
+        col = _gpu_kernel_column(Xg, X, row_buf, p, unit_diag)
+        if t > 0:
+            col = col - torch.mv(Lt[:t].t(), Lt[:t, p])
+        ell = col / torch.sqrt(d[p])
+        Lt[t] = ell
+        d = torch.clamp(d - ell * ell, min=0.0)
+        d[p] = 0.0
+
+    del Lt, d, Xg, row_buf
+    torch.cuda.empty_cache()
+    return pivots
+
+
+def assign_to_reps_matfree_gpu(X, reps: Sequence[int], unit_diag: bool = False,
+                               device: str = "cuda") -> np.ndarray:
+    """GPU twin of assign_to_reps_matfree. Strict `<` keeps the earlier rep on ties."""
+    _gpu_require(device)
+    dev = torch.device(device)
+    n = int(X.shape[0])
+    Xg = _gpu_upload_csr(X, dev)
+    row_buf = torch.zeros(int(X.shape[1]), dtype=torch.float64, device=dev)
+
+    diag = (torch.ones(n, dtype=torch.float64, device=dev) if unit_diag
+            else torch.from_numpy(_matfree_diag(X, unit_diag=False)).to(dev))
+    best = torch.full((n,), float("inf"), dtype=torch.float64, device=dev)
+    rep_of = torch.empty(n, dtype=torch.int32, device=dev)
+    for r in reps:
+        kr = _gpu_kernel_column(Xg, X, row_buf, int(r), unit_diag)
+        d2 = diag + diag[int(r)] - 2.0 * kr
+        mask = d2 < best                      # strict: an earlier rep wins ties
+        best = torch.where(mask, d2, best)
+        rep_of = torch.where(mask, torch.tensor(int(r), dtype=torch.int32, device=dev), rep_of)
+
+    out = rep_of.cpu().numpy()
+    for r in reps:
+        out[int(r)] = int(r)
+    del best, rep_of, diag, Xg, row_buf
+    torch.cuda.empty_cache()
+    return out
+
+
+def resolve_scan_backend(backend: str) -> str:
+    """Map 'auto' to 'gpu' when a CUDA device is usable, else 'cpu'. 'gpu'/'cuda' -> 'gpu'."""
+    bk = str(backend).lower()
+    if bk == "auto":
+        return "gpu" if (_HAS_TORCH and torch.cuda.is_available()) else "cpu"
+    if bk in {"gpu", "cuda"}:
+        return "gpu"
+    if bk == "cpu":
+        return "cpu"
+    raise ValueError(f"backend must be 'cpu', 'gpu' or 'auto', got: {backend!r}")
+
+
 def _load_indexer_cache(cache_path):
     """Load a ScanIndexer (method/reps/rep_of/meta) from an .npz cache, or None if absent."""
     if not (cache_path and os.path.exists(cache_path)):
@@ -633,6 +766,7 @@ def build_scan_indexer(
     pivchol_m: int = 300,
     matfree: Optional[bool] = None,
     matfree_threshold: int = 20000,
+    backend: str = "cpu",
     random_state: Optional[np.random.RandomState] = None,
     cache_path: Optional[str] = None,
 ) -> ScanIndexer:
@@ -668,9 +802,14 @@ def build_scan_indexer(
                 raise RuntimeError("Matrix-free pivchol requires scipy; install scipy or pass matfree=False.")
             X = wl_feature_matrix(graphs, h=int(wl_h), normalize=True)
             # normalize=True -> unit diagonal convention, same as the dense path.
-            reps = pivoted_cholesky_matfree(X, m=int(pivchol_m), unit_diag=True)
-            rep_of = assign_to_reps_matfree(X, reps, unit_diag=True)
-            meta = {"wl_h": int(wl_h), "pivchol_m": len(reps), "matfree": True}
+            bk = resolve_scan_backend(backend)
+            if bk == "gpu":
+                reps = pivoted_cholesky_matfree_gpu(X, m=int(pivchol_m), unit_diag=True)
+                rep_of = assign_to_reps_matfree_gpu(X, reps, unit_diag=True)
+            else:
+                reps = pivoted_cholesky_matfree(X, m=int(pivchol_m), unit_diag=True)
+                rep_of = assign_to_reps_matfree(X, reps, unit_diag=True)
+            meta = {"wl_h": int(wl_h), "pivchol_m": len(reps), "matfree": True, "backend": bk}
         else:
             # Dense path (small N).
             K = wl_kernel_matrix(graphs, h=int(wl_h), normalize=True, dtype=np.float32)
