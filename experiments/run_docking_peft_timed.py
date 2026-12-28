@@ -118,7 +118,8 @@ def run_one(args, train_mode: str):
         if getattr(args, "scan_cache_dir", None):
             key = (f"scan_{args.target}_{args.domain_scan_method}"
                    f"_wl{args.scan_wl_h}_m{args.scan_pivchol_m}"
-                   f"_fft{args.scan_fft_m}_km{args.scan_kmeans_k}.npz")
+                   f"_fft{args.scan_fft_m}_km{args.scan_kmeans_k}"
+                   f"_{getattr(args, 'scan_backend', 'cpu')}.npz")
             scan_cache_path = os.path.join(args.scan_cache_dir, key)
         scan_indexer = build_scan_indexer(
             graphs=graph_data,
@@ -129,6 +130,7 @@ def run_one(args, train_mode: str):
             kmeans_iter=args.scan_kmeans_iter,
             pivchol_m=args.scan_pivchol_m,
             matfree=(None if args.scan_matfree == "auto" else (args.scan_matfree == "true")),
+            backend=getattr(args, "scan_backend", "cpu"),
             random_state=algo_rds,
             cache_path=scan_cache_path,
         )
@@ -435,6 +437,11 @@ if __name__ == "__main__":
     parser.add_argument("--scan_kmeans_iter", type=int, default=8)
     parser.add_argument("--scan_pivchol_m", type=int, default=300)
     parser.add_argument("--scan_matfree", type=str, default="auto", choices=["auto", "true", "false"])
+    parser.add_argument("--scan_backend", type=str, default="cpu",
+                        choices=["cpu", "gpu", "auto"],
+                        help="Backend for matrix-free pivoted Cholesky + representative "
+                             "assignment. gpu needs torch + CUDA. Representatives can differ "
+                             "between backends on near-tied pivots, so caches are keyed by backend.")
     parser.add_argument("--scan_cache_dir", type=str, default=None,
                         help="Directory to cache/reuse the scan indexer across seeds (seed-independent).")
     parser.add_argument("--scan_tie_break", type=str, default="first",

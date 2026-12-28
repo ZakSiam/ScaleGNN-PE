@@ -21,6 +21,38 @@ phased structure and removes the redundant computation with two orthogonal compr
 The two axes compose multiplicatively, which is what makes phased elimination run at
 `n = 10⁶` where GNN-PE and GNN-UCB go out of memory.
 
+### Index construction on the GPU
+
+Building the scan index is a one-off, seed-independent preprocessing step: WL features, then
+pivoted Cholesky, then nearest-representative assignment. Pass `--scan_backend gpu` to run the
+two linear-algebra stages on the GPU (`--scan_backend auto` picks `gpu` when torch and a CUDA
+device are available; the default stays `cpu`).
+
+```bash
+python main.py --dataset docking --algo peft --target 3CLPro \
+    --domain_scan_method pivchol --scan_pivchol_m 1000 \
+    --scan_backend gpu --scan_cache_dir results/scan_cache
+```
+
+On one A100-SXM4-80GB over a 10⁶-molecule library, Cholesky plus assignment drops from
+500–587 s to 4.2–4.8 s (103–128×). WL feature extraction stays on the CPU — it is sparse
+subtree hashing, not linear algebra — and becomes ~98% of the remaining build time, so the
+end-to-end index build is roughly 4.1–4.4 min per target rather than 12.7–14.2 min. The index
+is built once per library and reused across seeds and campaigns.
+
+Both backends run the same algorithm, and `tests/test_scan_backend_equivalence.py` checks they
+agree exactly on well-separated domains. They **can** select different representatives when
+residual variances are near-tied, since the floating-point reduction order differs: on 3CLPro
+this moves ~1.1% of assignments. Caches are therefore keyed by backend and `ScanIndexer.meta`
+records which one built them — do not mix a CPU-built index with GPU-built timings.
+
+To time the three stages separately:
+
+```bash
+python scripts/measure_scan_parts.py --target 3CLPro --m 1000 \
+    --backend gpu --out scan_parts_3CLPro_gpu.json
+```
+
 ## Setup
 
 ```bash
